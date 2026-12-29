@@ -4,7 +4,9 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityService.ScreenshotResult
 import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.RenderEffect
 import android.graphics.Shader
@@ -20,13 +22,13 @@ import android.widget.ImageView
 // Jeda singkat agar layar Recents sudah tergambar sebelum screenshot diambil
 private const val SCREENSHOT_DELAY_MS = 200L
 
-// Cadangan untuk Android 11: overlay gelap tanpa screenshot
-private val OVERLAY_COLOR: Int = 0xE6000000L.toInt()
-
 class RecentsBlurService : AccessibilityService() {
   private val handler = Handler(Looper.getMainLooper())
   private var overlay: View? = null
   private var pending = false
+
+  // Dinaikkan saat Recents ditinggalkan, supaya screenshot yang masih berjalan dibatalkan
+  private var requestToken = 0
 
   override fun onAccessibilityEvent(event: AccessibilityEvent) {
     if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
@@ -41,6 +43,11 @@ class RecentsBlurService : AccessibilityService() {
 
   override fun onInterrupt() {
     removeOverlay()
+  }
+
+  override fun onUnbind(intent: Intent?): Boolean {
+    removeOverlay()
+    return super.onUnbind(intent)
   }
 
   override fun onDestroy() {
@@ -59,10 +66,15 @@ class RecentsBlurService : AccessibilityService() {
   private fun onRecentsOpened() {
     if (overlay != null || pending || !hasSelectedApps()) return
     pending = true
-    handler.postDelayed({ takeScreenshotAndBlur() }, SCREENSHOT_DELAY_MS)
+    val token = ++requestToken
+    handler.postDelayed({ takeScreenshotAndBlur(token) }, SCREENSHOT_DELAY_MS)
   }
 
-  private fun takeScreenshotAndBlur() {
+  private fun takeScreenshotAndBlur(token: Int) {
+    if (token != requestToken) {
+      pending = false
+      return
+    }
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
       pending = false
       return
@@ -71,31 +83,40 @@ class RecentsBlurService : AccessibilityService() {
     takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
       override fun onSuccess(result: ScreenshotResult) {
         val buffer = result.hardwareBuffer
-        val bitmap = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
-          ?.copy(Bitmap.Config.ARGB_8888, false)
+        val bitmap = runCatching {
+          Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+            ?.copy(Bitmap.Config.ARGB_8888, false)
+        }.getOrNull()
         buffer.close()
+        // Jangan pasang overlay jika Recents sudah ditutup saat screenshot diambil
+        if (token != requestToken) return
         pending = false
         showOverlay(bitmap)
       }
 
       override fun onFailure(errorCode: Int) {
+        if (token != requestToken) return
         pending = false
+        // Screenshot gagal: tetap tutup dengan overlay gelap seperti Android 11
+        showOverlay(null)
       }
     })
   }
 
   private fun showOverlay(bitmap: Bitmap?) {
     removeOverlay()
-    val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    val radius = radiusPx()
+    val intensity = readIntensity().coerceIn(0, 100)
+    if (intensity <= 0) return
 
+    val radius = intensity * BLUR_DP_PER_STEP * resources.displayMetrics.density
     val view = ImageView(this).apply {
       scaleType = ImageView.ScaleType.FIT_XY
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && bitmap != null && radius > 0f) {
+      if (bitmap != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         setImageBitmap(bitmap)
         setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP))
       } else {
-        setBackgroundColor(OVERLAY_COLOR)
+        val alpha = (intensity / 100f) * OVERLAY_MAX_ALPHA
+        setBackgroundColor(Color.argb((alpha * 255).toInt(), 0, 0, 0))
       }
     }
 
@@ -109,11 +130,15 @@ class RecentsBlurService : AccessibilityService() {
         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
       PixelFormat.TRANSLUCENT
     )
-    wm.addView(view, params)
-    overlay = view
+    val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    overlay = runCatching {
+      wm.addView(view, params)
+      view
+    }.getOrNull()
   }
 
   private fun removeOverlay() {
+    requestToken++
     handler.removeCallbacksAndMessages(null)
     pending = false
     val view = overlay ?: return
@@ -124,9 +149,6 @@ class RecentsBlurService : AccessibilityService() {
 
   private fun hasSelectedApps(): Boolean =
     prefs().getStringSet(KEY_SELECTED_APPS, emptySet())?.isNotEmpty() == true
-
-  private fun radiusPx(): Float =
-    readIntensity() * BLUR_DP_PER_STEP * resources.displayMetrics.density
 
   private fun readIntensity(): Int =
     prefs().getInt(KEY_INTENSITY, DEFAULT_INTENSITY)

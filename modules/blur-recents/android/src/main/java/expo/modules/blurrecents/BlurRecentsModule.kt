@@ -1,6 +1,7 @@
 package expo.modules.blurrecents
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -14,6 +15,7 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 internal const val PREFS_NAME = "blur_recents"
+internal const val KEY_ENABLED = "enabled"
 internal const val KEY_INTENSITY = "intensity"
 internal const val KEY_SELECTED_APPS = "selected_apps"
 internal const val DEFAULT_INTENSITY = 60
@@ -23,26 +25,26 @@ internal const val BLUR_DP_PER_STEP = 0.5f
 
 // Cadangan untuk Android 11: overlay gelap. Intensitas 100 berarti opacity 90%.
 private const val OVERLAY_TAG = "blur_recents_overlay"
-private const val OVERLAY_MAX_ALPHA = 0.9f
+internal const val OVERLAY_MAX_ALPHA = 0.9f
 
 class BlurRecentsModule : Module() {
-  private var enabled = false
+  @Volatile
   private var obscured = false
 
   override fun definition() = ModuleDefinition {
     Name("BlurRecents")
 
     Function("enable") {
-      enabled = true
+      prefs()?.edit()?.putBoolean(KEY_ENABLED, true)?.apply()
     }
 
     Function("disable") {
-      enabled = false
+      prefs()?.edit()?.putBoolean(KEY_ENABLED, false)?.apply()
       appContext.currentActivity?.let { applyObscured(it, false) }
     }
 
     Function("isEnabled") {
-      enabled
+      readEnabled()
     }
 
     Function("setIntensity") { value: Int ->
@@ -86,7 +88,10 @@ class BlurRecentsModule : Module() {
         ctx.contentResolver,
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
       ) ?: return@Function false
-      enabledServices.contains("${ctx.packageName}/${RecentsBlurService::class.java.name}")
+      val service = ComponentName(ctx, RecentsBlurService::class.java)
+      enabledServices.split(':').any { entry ->
+        ComponentName.unflattenFromString(entry.trim()) == service
+      }
     }
 
     Function("openAccessibilitySettings") {
@@ -97,7 +102,7 @@ class BlurRecentsModule : Module() {
 
     // Dipanggil saat app pindah ke background, sebelum layar Recents diambil
     OnActivityEntersBackground {
-      if (enabled) {
+      if (readEnabled()) {
         appContext.currentActivity?.let { applyObscured(it, true) }
       }
     }
@@ -110,6 +115,9 @@ class BlurRecentsModule : Module() {
 
   private fun prefs() =
     appContext.reactContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  private fun readEnabled(): Boolean =
+    prefs()?.getBoolean(KEY_ENABLED, false) ?: false
 
   private fun readIntensity(): Int =
     prefs()?.getInt(KEY_INTENSITY, DEFAULT_INTENSITY) ?: DEFAULT_INTENSITY

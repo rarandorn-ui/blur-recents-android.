@@ -13,7 +13,7 @@ Versi ini ditulis ulang dari nol untuk Android saja. Kodenya tidak disalin dari 
 - `modules/blur-recents/android/.../BlurRecentsModule.kt`: modul native untuk blur app ini, daftar app, dan pengaturan
   - saat app ke background: pasang efek blur sesuai versi Android
   - saat app ke depan: lepas efek blur
-  - intensitas dan daftar app pilihan disimpan di SharedPreferences
+  - status aktif/nonaktif, intensitas, dan daftar app pilihan disimpan di SharedPreferences
 - `modules/blur-recents/android/.../RecentsBlurService.kt`: Accessibility Service untuk blur layar Recents
   - saat Recents terbuka dan ada app pilihan: ambil screenshot, blur, lalu tutup layar Recents dengan hasilnya
   - saat pindah ke app lain atau Recents ditutup: overlay dilepas
@@ -22,7 +22,7 @@ Versi ini ditulis ulang dari nol untuk Android saja. Kodenya tidak disalin dari 
 
 | Versi | Blur app ini | Blur layar Recents |
 |---|---|---|
-| Android 11 (API 30) | Overlay gelap, kepekatan mengikuti slider | Overlay gelap (tanpa screenshot blur) |
+| Android 11 (API 30) | Overlay gelap, kepekatan mengikuti slider | Overlay gelap, kepekatan mengikuti slider (tanpa screenshot blur) |
 | Android 12 ke atas (API 31 ke atas) | Blur sungguhan (`RenderEffect`), radius mengikuti slider | Blur sungguhan dari screenshot |
 
 Minimum Android sekarang 11 (API 30), karena Accessibility Service untuk screenshot butuh Android 11.
@@ -32,7 +32,8 @@ Minimum Android sekarang 11 (API 30), karena Accessibility Service untuk screens
 ## Pengaturan saat ini
 
 - Versi minimum: Android 11 (API 30), lewat `expo-build-properties`
-- Intensitas: 0 sampai 100, default 60. Radius blur = intensitas x 0,5 dp, jadi maksimum 50 dp
+- Intensitas: 0 sampai 100, default 60. Radius blur = intensitas x 0,5 dp, jadi maksimum 50 dp. Intensitas 0 berarti tanpa blur
+- Status aktif/nonaktif ikut disimpan di SharedPreferences, jadi tetap seperti semula setelah app ditutup
 - Package: `com.example.blurrecents` (ganti sebelum dipublikasikan)
 - Pustaka tambahan: `@react-native-community/slider` 5.2.3
 
@@ -48,6 +49,7 @@ Minimum Android sekarang 11 (API 30), karena Accessibility Service untuk screens
 
 - Sudah dicek: TypeScript lolos (`npm run typecheck`), konfigurasi Expo valid, modul lokal terdeteksi autolink.
 - Terkompilasi di GitHub Actions: build release (termasuk kode Kotlin) dijalankan di GitHub, bukan di sesi ini.
+- Perbaikan bug terakhir: status aktif disimpan permanen, cek izin Accessibility lebih akurat, screenshot yang masih berjalan dibatalkan saat Recents ditutup, overlay cadangan mengikuti slider dan tidak membuat app crash bila jendela overlay gagal dipasang.
 - Belum dicek: perilaku di HP sungguhan, termasuk deteksi Recents, screenshot, dan slider.
 - Belum dicek: kompatibilitas peer dependency `@react-native-community/slider` dengan React Native 0.83.
 
