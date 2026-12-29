@@ -130,10 +130,13 @@ export default function App() {
       </TouchableOpacity>
 
       <Text style={styles.hint}>
-        Recents akan diblur setiap kali dibuka, selama ada app yang dipilih di bawah.
+        Recents akan diblur hanya untuk app yang dipilih di bawah.
       </Text>
 
-      <Text style={styles.section}>Pilih app</Text>
+      <View style={styles.sectionRow}>
+        <Text style={styles.sectionInline}>Pilih app</Text>
+        <Text style={styles.count}>{selected.length} dipilih</Text>
+      </View>
     </View>
   );
 
@@ -186,6 +189,23 @@ const styles = StyleSheet.create({
     marginTop: 24,
     marginBottom: 10,
     color: '#1d2330',
+  },
+  sectionRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 24,
+    marginBottom: 10,
+  },
+  sectionInline: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#1d2330',
+  },
+  count: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#2f6fed',
   },
   row: {
     flexDirection: 'row',
