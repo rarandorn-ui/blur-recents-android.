@@ -18,7 +18,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import android.view.Display
 import android.view.Gravity
 import android.view.View
@@ -30,8 +29,6 @@ import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.ImageView
 import java.util.Locale
 import kotlin.math.abs
-
-private const val TAG = "BlurRecents"
 
 // Jeda singkat agar layar Recents dan kartunya sudah tergambar sebelum dicek
 private const val SETTLE_DELAY_MS = 150L
@@ -90,6 +87,7 @@ private class LabelMatch(val packages: List<String>, val label: String, val exac
 
 class RecentsBlurService : AccessibilityService() {
   private val handler = Handler(Looper.getMainLooper())
+  private var lastNoisyEventLogAt = 0L
   private val overlayViews = mutableListOf<View>()
   private var overlaysShownFor: List<TaskCard> = emptyList()
 
@@ -119,12 +117,19 @@ class RecentsBlurService : AccessibilityService() {
 
   private val evaluateRunnable = Runnable { evaluate() }
 
+  override fun onServiceConnected() {
+    super.onServiceConnected()
+    DiagLog.init(applicationContext)
+    DiagLog.i("layanan tersambung (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
+  }
+
   override fun onAccessibilityEvent(event: AccessibilityEvent) {
     val pkg = event.packageName?.toString().orEmpty()
     val cls = event.className?.toString().orEmpty()
 
     when (event.eventType) {
       AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+        logEventThrottled("WINDOWS_CHANGED", pkg, cls)
         scheduleEvaluate(SETTLE_DELAY_MS)
       }
 
@@ -136,7 +141,7 @@ class RecentsBlurService : AccessibilityService() {
         }
         followUpIndex = 0
         watchdogTicks = 0
-        Log.d(TAG, "event WINDOW_STATE_CHANGED pkg=$pkg cls=$cls")
+        DiagLog.d("event WINDOW_STATE_CHANGED pkg=$pkg cls=$cls")
         // Jangan mengandalkan daftar package/kelas: sebagian HP (mis. Vivo) mengirim
         // event jendela lain saat Recents terbuka. Selalu evaluasi ulang; isi pohon
         // jendela yang menentukan apakah Recents sedang tampil atau tidak.
@@ -146,6 +151,7 @@ class RecentsBlurService : AccessibilityService() {
       AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
         if (pkg == packageName) return
         if (!shouldTrackContentChanges(pkg, cls)) return
+        logEventThrottled("WINDOW_CONTENT_CHANGED", pkg, cls)
         // Saat Recents tidak tampil, jangan menelusuri pohon tiap event: cukup sesekali
         val idle = overlayViews.isEmpty() && pendingTargets == null && !recentsActive
         val since = SystemClock.uptimeMillis() - lastEvaluateAt
@@ -163,11 +169,21 @@ class RecentsBlurService : AccessibilityService() {
     return looksLikeRecentsClass(cls)
   }
 
+  // Event yang ramai (mis. saat menggeser kartu) dicatat paling sering 2x per detik
+  private fun logEventThrottled(label: String, pkg: String, cls: String) {
+    val now = SystemClock.uptimeMillis()
+    if (now - lastNoisyEventLogAt < 500L) return
+    lastNoisyEventLogAt = now
+    DiagLog.d("event $label pkg=$pkg cls=$cls")
+  }
+
   override fun onInterrupt() {
+    DiagLog.i("layanan diinterupsi")
     clearOverlays()
   }
 
   override fun onUnbind(intent: Intent?): Boolean {
+    DiagLog.i("layanan dilepas")
     handler.removeCallbacksAndMessages(null)
     clearOverlays()
     return super.onUnbind(intent)
@@ -189,20 +205,24 @@ class RecentsBlurService : AccessibilityService() {
     val selected = selectedApps()
     if (!readEnabled()) {
       // "Aktifkan blur" dimatikan: jangan pernah menampilkan blur
+      logSummary("evaluate: blur nonaktif")
       clearOverlays()
       return
     }
     if (selected.isEmpty()) {
+      logSummary("evaluate: belum ada app yang dipilih")
       clearOverlays()
       return
     }
     if (readIntensity().coerceIn(0, 100) <= 0) {
+      logSummary("evaluate: intensitas 0, blur tidak dipasang")
       clearOverlays()
       return
     }
 
     refreshLabelMap()
     if (labelToPackages.isEmpty()) {
+      logSummary("evaluate: daftar label app kosong")
       clearOverlays()
       return
     }
@@ -279,7 +299,7 @@ class RecentsBlurService : AccessibilityService() {
       foundCards.joinToString { "${it.label}@${it.rect.toShortString()}" }
     if (cardsLog != lastCardsLog) {
       lastCardsLog = cardsLog
-      Log.i(TAG, cardsLog)
+      DiagLog.i(cardsLog)
     }
 
     if (targets.isEmpty()) {
@@ -306,7 +326,7 @@ class RecentsBlurService : AccessibilityService() {
     if (followUpIndex < FOLLOW_UP_DELAYS_MS.size) {
       val delay = FOLLOW_UP_DELAYS_MS[followUpIndex]
       followUpIndex++
-      Log.d(TAG, "kartu belum terbaca, coba lagi dalam ${delay}ms")
+      DiagLog.d("kartu belum terbaca, coba lagi dalam ${delay}ms")
       scheduleEvaluate(delay)
     } else {
       followUpIndex = 0
@@ -336,7 +356,7 @@ class RecentsBlurService : AccessibilityService() {
   private fun logSummary(sig: String) {
     if (sig == lastEvalSignature) return
     lastEvalSignature = sig
-    Log.i(TAG, sig)
+    DiagLog.i(sig)
   }
 
   // Pohon jendela aktif, plus jendela aplikasi lain (kalau tersedia) sebagai cadangan
@@ -373,10 +393,7 @@ class RecentsBlurService : AccessibilityService() {
       pendingTargets = null
       return
     }
-    Log.d(
-      TAG,
-      "capture: percobaan $attempt, ${targets.size} kartu, intensitas=$intensity"
-    )
+    DiagLog.d("capture: percobaan $attempt, ${targets.size} kartu, intensitas=$intensity")
 
     // Di bawah Android 12 belum ada RenderEffect: kartu terpilih digelapkan
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
@@ -401,13 +418,13 @@ class RecentsBlurService : AccessibilityService() {
         if (bitmap == null) {
           retryOrDim(targets, attempt, token, "bitmap kosong")
         } else {
-          Log.d(TAG, "screenshot ok ${bitmap.width}x${bitmap.height}")
+          DiagLog.d("screenshot ok ${bitmap.width}x${bitmap.height}")
           showBlurOverlays(targets, bitmap, intensity)
         }
       }
 
       override fun onFailure(errorCode: Int) {
-        Log.w(TAG, "Screenshot gagal (kode $errorCode), percobaan $attempt")
+        DiagLog.w("Screenshot gagal (kode $errorCode), percobaan $attempt")
         if (token != captureToken) return
         retryOrDim(targets, attempt, token, "kode $errorCode")
       }
@@ -416,7 +433,7 @@ class RecentsBlurService : AccessibilityService() {
     runCatching {
       takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
     }.onFailure {
-      Log.w(TAG, "takeScreenshot error: ${it.message}")
+      DiagLog.w("takeScreenshot error: ${it.message}")
       retryOrDim(targets, attempt, token, it.message ?: "gagal")
     }
   }
@@ -429,7 +446,7 @@ class RecentsBlurService : AccessibilityService() {
       }, SCREENSHOT_RETRY_DELAY_MS)
       return
     }
-    Log.w(TAG, "Screenshot tetap gagal ($reason); pakai lapisan gelap di kartu terpilih")
+    DiagLog.w("Screenshot tetap gagal ($reason); pakai lapisan gelap di kartu terpilih")
     showDimOverlays(targets, readIntensity())
   }
 
@@ -463,7 +480,14 @@ class RecentsBlurService : AccessibilityService() {
 
       val crop = runCatching {
         Bitmap.createBitmap(bitmap, cropRect.left, cropRect.top, cropRect.width(), cropRect.height())
-      }.getOrNull() ?: continue
+      }.getOrNull()
+      if (crop == null) {
+        DiagLog.w(
+          "potong kartu gagal: ${card.label}@${card.rect.toShortString()} " +
+            "crop=${cropRect.toShortString()} screenshot=${bitmap.width}x${bitmap.height}"
+        )
+        continue
+      }
 
       val view = ImageView(this).apply {
         scaleType = ImageView.ScaleType.FIT_XY
@@ -476,8 +500,7 @@ class RecentsBlurService : AccessibilityService() {
     }
     overlaysShownFor = shown
     pendingTargets = null
-    Log.i(
-      TAG,
+    DiagLog.i(
       "blur: ${shown.size}/${targets.size} overlay terpasang, radius=${radius.toInt()}px " +
         shown.joinToString { "${it.label}@${it.rect.toShortString()}" }
     )
@@ -509,7 +532,7 @@ class RecentsBlurService : AccessibilityService() {
     }
     overlaysShownFor = shown
     pendingTargets = null
-    Log.i(TAG, "lapisan gelap: ${shown.size}/${targets.size} overlay terpasang")
+    DiagLog.i("lapisan gelap: ${shown.size}/${targets.size} overlay terpasang")
   }
 
   private fun addOverlay(view: View, rect: Rect): Boolean {
@@ -534,7 +557,7 @@ class RecentsBlurService : AccessibilityService() {
       overlayViews += view
       true
     }.getOrElse {
-      Log.w(TAG, "Gagal memasang overlay: ${it.javaClass.simpleName}: ${it.message}")
+      DiagLog.w("Gagal memasang overlay: ${it.javaClass.simpleName}: ${it.message}")
       false
     }
   }

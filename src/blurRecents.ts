@@ -16,6 +16,19 @@ type BlurRecentsNative = {
   setSelectedApps(packages: string[]): void;
   isAccessibilityEnabled(): boolean;
   openAccessibilitySettings(): void;
+  getDiagLog(): string;
+  clearDiagLog(): void;
+  getDiagInfo(): DiagInfo;
+  copyText(text: string): boolean;
+  shareText(title: string, text: string): boolean;
+};
+
+export type DiagInfo = {
+  appVersion: string;
+  androidRelease: string;
+  sdk: number;
+  serviceEnabled: boolean;
+  canTakeScreenshot: boolean;
 };
 
 // Null di luar Android (atau jika modul native belum ter-build)
@@ -62,4 +75,34 @@ export function isAccessibilityEnabled(): boolean {
 
 export function openAccessibilitySettings(): void {
   Native?.openAccessibilitySettings();
+}
+
+// ---- Layar Diagnostik ----
+
+export function getDiagLog(): string {
+  return Native?.getDiagLog() ?? '';
+}
+
+export function clearDiagLog(): void {
+  Native?.clearDiagLog();
+}
+
+export function getDiagInfo(): DiagInfo {
+  return (
+    Native?.getDiagInfo() ?? {
+      appVersion: '?',
+      androidRelease: '?',
+      sdk: 0,
+      serviceEnabled: false,
+      canTakeScreenshot: false,
+    }
+  );
+}
+
+export function copyText(text: string): boolean {
+  return Native?.copyText(text) ?? false;
+}
+
+export function shareText(title: string, text: string): boolean {
+  return Native?.shareText(title, text) ?? false;
 }

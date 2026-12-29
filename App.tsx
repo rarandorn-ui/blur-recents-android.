@@ -10,6 +10,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import Diagnostics from './src/Diagnostics';
 import {
   type AppInfo,
   disable,
@@ -25,6 +26,7 @@ import {
 } from './src/blurRecents';
 
 export default function App() {
+  const [screen, setScreen] = useState<'main' | 'diag'>('main');
   const [blurOn, setBlurOn] = useState(false);
   const [intensity, setIntensityState] = useState(60);
   const [accessibilityOn, setAccessibilityOn] = useState(false);
@@ -57,6 +59,10 @@ export default function App() {
     );
   }
 
+  if (screen === 'diag') {
+    return <Diagnostics onBack={() => setScreen('main')} />;
+  }
+
   const onToggle = (value: boolean) => {
     if (value) enable();
     else disable();
@@ -73,7 +79,15 @@ export default function App() {
 
   const header = (
     <View>
-      <Text style={styles.title}>Blur di Recents</Text>
+      <View style={styles.titleRow}>
+        <Text style={styles.title}>Blur di Recents</Text>
+        <TouchableOpacity
+          onPress={() => setScreen('diag')}
+          hitSlop={{ top: 10, bottom: 10, left: 12, right: 12 }}
+        >
+          <Text style={styles.diagLink}>Diagnostik</Text>
+        </TouchableOpacity>
+      </View>
 
       <View style={styles.row}>
         <Text style={styles.label}>Aktifkan blur</Text>
@@ -177,11 +191,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  titleRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'baseline',
+    marginBottom: 20,
+  },
   title: {
     fontSize: 22,
     fontWeight: '700',
-    marginBottom: 20,
     color: '#1d2330',
+  },
+  diagLink: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#2f6fed',
+    paddingLeft: 12,
   },
   section: {
     fontSize: 16,
