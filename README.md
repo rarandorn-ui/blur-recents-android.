@@ -1,81 +1,85 @@
 # Blur Recents (Android)
 
-Aplikasi Expo yang menutupi layarnya saat masuk layar Recents. Saat app di depan, screenshot tetap bisa diambil. Intensitas blur bisa diatur dari dalam app.
+Aplikasi Expo yang mengatur blur pada layar Recents. Ada dua fitur:
+1. **Blur app ini sendiri**: isi app ini diblur saat masuk Recents. Intensitasnya bisa diatur.
+2. **Blur aplikasi lain**: layar Recents diblur setiap kali dibuka, selama ada app yang dipilih. Ini memakai Accessibility Service.
 
 Versi ini ditulis ulang dari nol untuk Android saja. Kodenya tidak disalin dari repo asli.
 
 ## Struktur
 
-- `App.tsx`: layar utama (toggle, status, slider intensitas, contoh data)
-- `src/blurRecents.ts`: wrapper TypeScript untuk `enable`, `disable`, `isEnabled`, `setIntensity`, `getIntensity`
-- `modules/blur-recents/android/.../BlurRecentsModule.kt`: modul native Kotlin
+- `App.tsx`: layar utama (toggle, slider intensitas, izin Accessibility, daftar app)
+- `src/blurRecents.ts`: wrapper TypeScript untuk modul native
+- `modules/blur-recents/android/.../BlurRecentsModule.kt`: modul native untuk blur app ini, daftar app, dan pengaturan
   - saat app ke background: pasang efek blur sesuai versi Android
   - saat app ke depan: lepas efek blur
-  - intensitas disimpan di SharedPreferences, jadi tetap ada setelah app ditutup
+  - intensitas dan daftar app pilihan disimpan di SharedPreferences
+- `modules/blur-recents/android/.../RecentsBlurService.kt`: Accessibility Service untuk blur layar Recents
+  - saat Recents terbuka dan ada app pilihan: ambil screenshot, blur, lalu tutup layar Recents dengan hasilnya
+  - saat pindah ke app lain atau Recents ditutup: overlay dilepas
 
 ## Efek per versi Android
 
-| Versi | Efek | Catatan |
+| Versi | Blur app ini | Blur layar Recents |
 |---|---|---|
-| Android 10 dan 11 (API 29 sampai 30) | Overlay gelap, kepekatan mengikuti slider | Tidak ada blur sungguhan |
-| Android 12 (API 31 sampai 32) | Blur sungguhan (`RenderEffect`), radius mengikuti slider | |
-| Android 13 ke atas (API 33 ke atas) | Blur sungguhan | Sama seperti Android 12 |
+| Android 11 (API 30) | Overlay gelap, kepekatan mengikuti slider | Overlay gelap (tanpa screenshot blur) |
+| Android 12 ke atas (API 31 ke atas) | Blur sungguhan (`RenderEffect`), radius mengikuti slider | Blur sungguhan dari screenshot |
 
-`FLAG_SECURE` dan `setRecentsScreenshotEnabled` tidak dipakai lagi, karena membuat thumbnail Recents kosong dan blur tidak terlihat.
+Minimum Android sekarang 11 (API 30), karena Accessibility Service untuk screenshot butuh Android 11.
+
+`FLAG_SECURE` dan `setRecentsScreenshotEnabled` tidak dipakai, karena membuat thumbnail Recents kosong dan blur tidak terlihat.
 
 ## Pengaturan saat ini
 
-- Versi minimum: Android 10 (API 29), lewat `expo-build-properties`
+- Versi minimum: Android 11 (API 30), lewat `expo-build-properties`
 - Intensitas: 0 sampai 100, default 60. Radius blur = intensitas x 0,5 dp, jadi maksimum 50 dp
-- Overlay di Android 10 dan 11: opacity maksimum 90%
 - Package: `com.example.blurrecents` (ganti sebelum dipublikasikan)
 - Pustaka tambahan: `@react-native-community/slider` 5.2.3
+
+## Blur aplikasi lain: batasan
+
+- **Cakupan**: yang diblur adalah seluruh layar Recents, bukan thumbnail app tertentu. Posisi thumbnail berbeda di tiap HP, dan tidak ada cara andal untuk menutup satu app saja.
+- **Aturan pemicu**: Recents diblur setiap kali dibuka, selama ada app yang dipilih. App pilihan tidak dicek apakah benar-benar ada di Recents.
+- **Deteksi Recents**: dicocokkan dari nama jendela (`Recents`, `Overview`, `quickstep`). Nama ini berbeda di tiap merek HP, jadi bisa tidak terdeteksi di HP tertentu.
+- **Izin**: Accessibility harus diaktifkan manual di Pengaturan. App juga meminta izin screenshot lewat Accessibility.
+- **Play Store**: Accessibility untuk keperluan seperti ini tidak diizinkan di Play Store. Cocok untuk APK pribadi.
 
 ## Status pengecekan
 
 - Sudah dicek: TypeScript lolos (`npm run typecheck`), konfigurasi Expo valid, modul lokal terdeteksi autolink.
-- Belum dicek: kode Kotlin belum dikompilasi. Sesi tempat kode ini dibuat tidak punya Android SDK.
-- Belum dicek: perilaku di HP sungguhan, termasuk slider dan efek di setiap versi.
+- Terkompilasi di GitHub Actions: build release (termasuk kode Kotlin) dijalankan di GitHub, bukan di sesi ini.
+- Belum dicek: perilaku di HP sungguhan, termasuk deteksi Recents, screenshot, dan slider.
 - Belum dicek: kompatibilitas peer dependency `@react-native-community/slider` dengan React Native 0.83.
-
-## Cara build APK
-
-Build perlu Android SDK, baik lewat PC dengan Android Studio maupun layanan cloud EAS Build (perlu akun Expo).
-
-```bash
-npm install
-npx expo run:android                  # dengan Android Studio dan HP yang terhubung via USB debugging
-```
-
-Atau dengan EAS Build:
-
-```bash
-npx eas-cli build:configure
-npx eas-cli build -p android --profile preview
-```
-
-## Cara uji
-
-1. Pasang APK di HP Android (uji minimal satu HP Android 10 atau 11, dan satu Android 12 ke atas).
-2. Nyalakan toggle "Aktifkan blur".
-3. Geser slider, lalu tutup dan buka lagi app. Nilainya harus tetap.
-4. Tekan Home, lalu buka Recents, dan periksa thumbnail app.
-
-## Risiko yang perlu dites
-
-- Screenshot saat app di background tidak diblok lagi, karena `FLAG_SECURE` dilepas.
-- Overlay dan blur dipasang saat `OnActivityEntersBackground`. Jika thumbnail masih menampilkan isi app, perlu mengganti waktu pemasangan.
-- Bug kedip dari repo asli tetap berlaku di bawah Android 13 dengan gesture navigation.
-- Tidak ada layanan uji otomatis untuk fitur ini.
 
 ## Build lewat GitHub Actions
 
-Cara ini tidak butuh komputer dengan Android SDK. Setiap push ke branch `main` menjalankan workflow `.github/workflows/build-apk.yml`.
+Setiap push ke branch `main` menjalankan workflow `.github/workflows/build-apk.yml`, yang membuat APK release.
 
-1. Push repo ke GitHub (repo private disarankan).
-2. Buka tab **Actions**, pilih run terbaru, lalu unduh artifact `blur-recents-debug-apk`.
-3. Buka file APK di HP dan izinkan pasang dari sumber lain.
+1. Buka tab **Actions** di GitHub repo ini.
+2. Pilih run terbaru, lalu unduh artifact `blur-recents-release-apk` di bagian bawah halaman.
+3. Ekstrak file zip-nya dan pasang `app-release.apk` di HP. Izinkan pasang dari sumber itu saat diminta.
 
 Catatan:
-- Build pertama kemungkinan gagal karena belum pernah dijalankan. Log error ada di tab Actions.
-- APK debug cukup untuk uji pribadi. Untuk dibagikan ke orang lain, perlu build release dengan kunci tanda tangan.
+- APK release ditandatangani dengan kunci debug. Cukup untuk uji pribadi, tapi tidak untuk Play Store.
+- Build bisa gagal jika ada kesalahan kompilasi. Log errornya ada di tab Actions.
+
+## Cara uji
+
+**Blur app ini**
+1. Nyalakan toggle "Aktifkan blur".
+2. Geser slider ke sekitar 60 supaya blur kelihatan jelas.
+3. Tekan Home, lalu buka Recents, dan lihat thumbnail "Blur Recents".
+
+**Blur aplikasi lain**
+1. Tekan tombol "Buka pengaturan Accessibility", lalu aktifkan "Blur Recents".
+2. Kembali ke app. Status Accessibility harus berubah menjadi Aktif.
+3. Centang satu atau lebih app di daftar.
+4. Buka beberapa app, lalu buka Recents. Layar Recents seharusnya diblur.
+5. Pilih salah satu kartu app di Recents. Blur harus hilang dan app terbuka.
+
+## Risiko yang perlu dites
+
+- Deteksi Recents bisa gagal di HP tertentu. Kalau itu terjadi, nama jendela Recents di HP tersebut perlu dicek.
+- Screenshot dan overlay bisa terlambat atau menangkap layar yang salah. Jeda 200 ms bisa perlu disesuaikan.
+- Overlay bisa hilang sendiri jika ada event jendela lain saat Recents terbuka.
+- Tidak ada layanan uji otomatis untuk fitur ini.

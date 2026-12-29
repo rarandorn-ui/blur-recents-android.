@@ -2,23 +2,26 @@ package expo.modules.blurrecents
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.os.Build
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
-private const val PREFS_NAME = "blur_recents"
-private const val KEY_INTENSITY = "intensity"
-private const val DEFAULT_INTENSITY = 60
+internal const val PREFS_NAME = "blur_recents"
+internal const val KEY_INTENSITY = "intensity"
+internal const val KEY_SELECTED_APPS = "selected_apps"
+internal const val DEFAULT_INTENSITY = 60
 
 // Radius blur dalam dp untuk setiap 1 poin intensitas. Intensitas 100 berarti 50 dp.
-private const val BLUR_DP_PER_STEP = 0.5f
+internal const val BLUR_DP_PER_STEP = 0.5f
 
-// Cadangan untuk Android 10 dan 11: overlay gelap. Intensitas 100 berarti opacity 90%.
+// Cadangan untuk Android 11: overlay gelap. Intensitas 100 berarti opacity 90%.
 private const val OVERLAY_TAG = "blur_recents_overlay"
 private const val OVERLAY_MAX_ALPHA = 0.9f
 
@@ -58,6 +61,40 @@ class BlurRecentsModule : Module() {
       readIntensity()
     }
 
+    Function("getInstalledApps") {
+      val ctx = appContext.reactContext ?: return@Function emptyList<Map<String, String>>()
+      val pm = ctx.packageManager
+      val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+      pm.queryIntentActivities(intent, 0)
+        .filter { it.activityInfo.packageName != ctx.packageName }
+        .map { mapOf("packageName" to it.activityInfo.packageName, "label" to it.loadLabel(pm).toString()) }
+        .distinctBy { it["packageName"] }
+        .sortedBy { it["label"] }
+    }
+
+    Function("getSelectedApps") {
+      readSelectedApps().toList()
+    }
+
+    Function("setSelectedApps") { packages: List<String> ->
+      prefs()?.edit()?.putStringSet(KEY_SELECTED_APPS, packages.toSet())?.apply()
+    }
+
+    Function("isAccessibilityEnabled") {
+      val ctx = appContext.reactContext ?: return@Function false
+      val enabledServices = Settings.Secure.getString(
+        ctx.contentResolver,
+        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+      ) ?: return@Function false
+      enabledServices.contains("${ctx.packageName}/${RecentsBlurService::class.java.name}")
+    }
+
+    Function("openAccessibilitySettings") {
+      appContext.reactContext?.startActivity(
+        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      )
+    }
+
     // Dipanggil saat app pindah ke background, sebelum layar Recents diambil
     OnActivityEntersBackground {
       if (enabled) {
@@ -76,6 +113,9 @@ class BlurRecentsModule : Module() {
 
   private fun readIntensity(): Int =
     prefs()?.getInt(KEY_INTENSITY, DEFAULT_INTENSITY) ?: DEFAULT_INTENSITY
+
+  private fun readSelectedApps(): Set<String> =
+    prefs()?.getStringSet(KEY_SELECTED_APPS, emptySet()) ?: emptySet()
 
   private fun applyObscured(activity: Activity, isObscured: Boolean) {
     activity.runOnUiThread {
@@ -99,7 +139,7 @@ class BlurRecentsModule : Module() {
       return
     }
 
-    // Android 10 dan 11: cadangan berupa overlay gelap
+    // Android 11: cadangan berupa overlay gelap
     val decor = view as? ViewGroup ?: return
     if (intensity <= 0) {
       removeOverlay(decor)

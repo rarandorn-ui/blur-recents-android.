@@ -1,22 +1,53 @@
 import Slider from '@react-native-community/slider';
-import { useEffect, useState } from 'react';
-import { Platform, StyleSheet, Switch, Text, View } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
 import {
+  AppState,
+  FlatList,
+  Platform,
+  StyleSheet,
+  Switch,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import {
+  type AppInfo,
   disable,
   enable,
+  getInstalledApps,
   getIntensity,
+  getSelectedApps,
+  isAccessibilityEnabled,
   isEnabled,
+  openAccessibilitySettings,
   setIntensity,
+  setSelectedApps,
 } from './src/blurRecents';
 
 export default function App() {
   const [blurOn, setBlurOn] = useState(false);
   const [intensity, setIntensityState] = useState(60);
+  const [accessibilityOn, setAccessibilityOn] = useState(false);
+  const [apps, setApps] = useState<AppInfo[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+
+  const refreshAccessibility = useCallback(() => {
+    setAccessibilityOn(isAccessibilityEnabled());
+  }, []);
 
   useEffect(() => {
     setBlurOn(isEnabled());
     setIntensityState(getIntensity());
-  }, []);
+    setSelected(getSelectedApps());
+    setApps(getInstalledApps());
+    refreshAccessibility();
+
+    // Status Accessibility diperbarui saat kembali dari pengaturan
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refreshAccessibility();
+    });
+    return () => sub.remove();
+  }, [refreshAccessibility]);
 
   if (Platform.OS !== 'android') {
     return (
@@ -32,8 +63,16 @@ export default function App() {
     setBlurOn(value);
   };
 
-  return (
-    <View style={styles.container}>
+  const toggleApp = (packageName: string, value: boolean) => {
+    const next = value
+      ? [...selected, packageName]
+      : selected.filter((p) => p !== packageName);
+    setSelected(next);
+    setSelectedApps(next);
+  };
+
+  const header = (
+    <View>
       <Text style={styles.title}>Blur di Recents</Text>
 
       <View style={styles.row}>
@@ -76,7 +115,47 @@ export default function App() {
       <Text style={styles.hint}>
         Tekan Home, lalu buka Recents untuk melihat hasilnya.
       </Text>
+
+      <Text style={styles.section}>Blur aplikasi lain</Text>
+
+      <View style={styles.row}>
+        <Text style={styles.label}>Izin Accessibility</Text>
+        <Text style={accessibilityOn ? styles.statusOn : styles.statusOff}>
+          {accessibilityOn ? 'Aktif' : 'Belum aktif'}
+        </Text>
+      </View>
+
+      <TouchableOpacity style={styles.button} onPress={openAccessibilitySettings}>
+        <Text style={styles.buttonText}>Buka pengaturan Accessibility</Text>
+      </TouchableOpacity>
+
+      <Text style={styles.hint}>
+        Recents akan diblur setiap kali dibuka, selama ada app yang dipilih di bawah.
+      </Text>
+
+      <Text style={styles.section}>Pilih app</Text>
     </View>
+  );
+
+  return (
+    <FlatList
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      data={apps}
+      keyExtractor={(item) => item.packageName}
+      ListHeaderComponent={header}
+      renderItem={({ item }) => (
+        <View style={styles.row}>
+          <Text style={styles.label} numberOfLines={1}>
+            {item.label}
+          </Text>
+          <Switch
+            value={selected.includes(item.packageName)}
+            onValueChange={(v) => toggleApp(item.packageName, v)}
+          />
+        </View>
+      )}
+    />
   );
 }
 
@@ -84,8 +163,11 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: '#f6f7f9',
+  },
+  content: {
     paddingHorizontal: 24,
     paddingTop: 64,
+    paddingBottom: 40,
   },
   center: {
     flex: 1,
@@ -96,6 +178,13 @@ const styles = StyleSheet.create({
     fontSize: 22,
     fontWeight: '700',
     marginBottom: 20,
+    color: '#1d2330',
+  },
+  section: {
+    fontSize: 16,
+    fontWeight: '700',
+    marginTop: 24,
+    marginBottom: 10,
     color: '#1d2330',
   },
   row: {
@@ -123,8 +212,10 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   label: {
+    flex: 1,
     fontSize: 16,
     color: '#1d2330',
+    marginRight: 12,
   },
   value: {
     fontSize: 16,
@@ -139,6 +230,18 @@ const styles = StyleSheet.create({
   statusOff: {
     fontSize: 15,
     color: '#5d6676',
+  },
+  button: {
+    backgroundColor: '#2f6fed',
+    padding: 12,
+    borderRadius: 10,
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  buttonText: {
+    color: '#ffffff',
+    fontSize: 15,
+    fontWeight: '600',
   },
   card: {
     backgroundColor: '#ffffff',
@@ -159,6 +262,6 @@ const styles = StyleSheet.create({
   hint: {
     fontSize: 14,
     color: '#5d6676',
-    marginTop: 16,
+    marginTop: 8,
   },
 });

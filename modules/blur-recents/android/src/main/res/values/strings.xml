@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recents_blur_service_description">Menutupi layar Recents dengan blur saat app pilihan ada. Tidak mengambil data lain.</string>
+</resources>
