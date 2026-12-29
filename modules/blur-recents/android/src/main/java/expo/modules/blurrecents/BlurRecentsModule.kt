@@ -8,7 +8,6 @@ import android.graphics.Shader
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
@@ -80,22 +79,9 @@ class BlurRecentsModule : Module() {
 
   private fun applyObscured(activity: Activity, isObscured: Boolean) {
     activity.runOnUiThread {
-      val window = activity.window
-      val decor = window.decorView
+      val decor = activity.window.decorView
       obscured = isObscured
-
-      if (isObscured) {
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        applyBlur(decor, readIntensity())
-      } else {
-        applyBlur(decor, 0)
-        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-      }
-
-      // API ini baru ada di Android 13 (API 33)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        activity.setRecentsScreenshotEnabled(!isObscured)
-      }
+      applyBlur(decor, if (isObscured) readIntensity() else 0)
     }
   }
 

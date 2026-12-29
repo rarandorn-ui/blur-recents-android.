@@ -9,8 +9,8 @@ Versi ini ditulis ulang dari nol untuk Android saja. Kodenya tidak disalin dari 
 - `App.tsx`: layar utama (toggle, status, slider intensitas, contoh data)
 - `src/blurRecents.ts`: wrapper TypeScript untuk `enable`, `disable`, `isEnabled`, `setIntensity`, `getIntensity`
 - `modules/blur-recents/android/.../BlurRecentsModule.kt`: modul native Kotlin
-  - saat app ke background: nyalakan `FLAG_SECURE`, pasang efek sesuai versi Android, dan atur thumbnail Recents (Android 13+)
-  - saat app ke depan: lepas efek dan kembalikan pengaturan semula
+  - saat app ke background: pasang efek blur sesuai versi Android
+  - saat app ke depan: lepas efek blur
   - intensitas disimpan di SharedPreferences, jadi tetap ada setelah app ditutup
 
 ## Efek per versi Android
@@ -18,10 +18,10 @@ Versi ini ditulis ulang dari nol untuk Android saja. Kodenya tidak disalin dari 
 | Versi | Efek | Catatan |
 |---|---|---|
 | Android 10 dan 11 (API 29 sampai 30) | Overlay gelap, kepekatan mengikuti slider | Tidak ada blur sungguhan |
-| Android 12 (API 31 sampai 32) | Blur sungguhan (`RenderEffect`), radius mengikuti slider | Tidak ada pengaturan thumbnail Recents |
-| Android 13 ke atas (API 33 ke atas) | Blur sungguhan, plus pengaturan thumbnail Recents | Cakupan penuh |
+| Android 12 (API 31 sampai 32) | Blur sungguhan (`RenderEffect`), radius mengikuti slider | |
+| Android 13 ke atas (API 33 ke atas) | Blur sungguhan | Sama seperti Android 12 |
 
-Semua versi memakai `FLAG_SECURE`.
+`FLAG_SECURE` dan `setRecentsScreenshotEnabled` tidak dipakai lagi, karena membuat thumbnail Recents kosong dan blur tidak terlihat.
 
 ## Pengaturan saat ini
 
@@ -63,7 +63,7 @@ npx eas-cli build -p android --profile preview
 
 ## Risiko yang perlu dites
 
-- `FLAG_SECURE` bisa membuat thumbnail tampil hitam atau kosong, sehingga blur tidak terlihat di Recents. Ini perilaku sistem Android dan bisa berbeda antar HP.
+- Screenshot saat app di background tidak diblok lagi, karena `FLAG_SECURE` dilepas.
 - Overlay dan blur dipasang saat `OnActivityEntersBackground`. Jika thumbnail masih menampilkan isi app, perlu mengganti waktu pemasangan.
 - Bug kedip dari repo asli tetap berlaku di bawah Android 13 dengan gesture navigation.
 - Tidak ada layanan uji otomatis untuk fitur ini.
