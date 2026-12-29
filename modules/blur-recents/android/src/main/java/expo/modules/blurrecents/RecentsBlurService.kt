@@ -26,13 +26,25 @@ import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.ImageView
 import java.util.Locale
+import kotlin.math.abs
 
 private const val TAG = "BlurRecents"
 
 // Jeda singkat agar layar Recents dan kartunya sudah tergambar sebelum dicek
-private const val SETTLE_DELAY_MS = 180L
+private const val SETTLE_DELAY_MS = 150L
+
+// Kalau layar Recents baru terbuka tapi kartunya belum terbaca, coba lagi beberapa kali
+private val FOLLOW_UP_DELAYS_MS = longArrayOf(250L, 500L, 900L)
+
+// Saat Recents tidak tampil, event perubahan isi layar (mis. dari Home) ditahan dulu
+private const val IDLE_CONTENT_MIN_INTERVAL_MS = 1000L
+
+// Selama Recents tampil, cek ulang berkala supaya kartu yang bergeser / baru muncul tetap terblur
+private const val WATCHDOG_INTERVAL_MS = 400L
+private const val WATCHDOG_MAX_TICKS = 25
 
 // Jeda sebelum mencoba screenshot lagi kalau percobaan pertama gagal
 private const val SCREENSHOT_RETRY_DELAY_MS = 250L
@@ -45,12 +57,20 @@ private const val CARD_CORNER_DP = 16f
 private const val MAX_OVERLAYS = 8
 
 // Batas penelusuran pohon aksesibilitas
-private const val MAX_NODES = 600
-private const val MAX_NODE_DEPTH = 40
+private const val MAX_NODES = 5000
+private const val MAX_NODE_DEPTH = 80
 
-// Kartu Recents tegak: minimal 30% lebar layar dan 22% tinggi layar
-private const val MIN_CARD_WIDTH_RATIO = 0.30f
-private const val MIN_CARD_HEIGHT_RATIO = 0.22f
+// Batas ukuran kartu Recents (proporsi layar). Longgar: beberapa launcher memakai
+// kartu lebih kecil atau lebih pipih dari biasanya.
+private const val MIN_CARD_WIDTH_RATIO = 0.28f
+private const val MIN_CARD_HEIGHT_RATIO = 0.28f
+private const val MAX_CARD_WIDTH_RATIO = 0.85f
+private const val MAX_CARD_HEIGHT_RATIO = 0.90f
+private const val MIN_CARD_ASPECT = 0.3f // tinggi / lebar minimum
+private const val MAX_CARD_ASPECT = 3.0f // tinggi / lebar maksimum
+
+// Posisi kartu dianggap sama kalau selisihnya tidak lebih dari ini (px)
+private const val RECT_TOLERANCE_PX = 4
 
 // Label app di-cache sebentar supaya tidak query PackageManager tiap event
 private const val LABEL_CACHE_MS = 60_000L
@@ -62,11 +82,11 @@ private val RECENTS_CLASS_HINTS = listOf(
   "taskswitcher", "appswitcher", "multitask", "recentapps", "smoothswitch"
 )
 
-private data class TaskCard(val rect: Rect, val packageName: String, val label: String)
+private data class TaskCard(val rect: Rect, val packages: List<String>, val label: String)
 
-private class NodeSnap(val rect: Rect, val texts: List<String>)
+private class NodeSnap(val rect: Rect, val texts: List<String>, val cls: String, val depth: Int)
 
-private class LabelMatch(val packageName: String, val label: String, val exact: Boolean)
+private class LabelMatch(val packages: List<String>, val label: String, val exact: Boolean)
 
 class RecentsBlurService : AccessibilityService() {
   private val handler = Handler(Looper.getMainLooper())
@@ -85,34 +105,62 @@ class RecentsBlurService : AccessibilityService() {
   private var homePackage: String? = null
   private var homeResolved = false
 
-  private var labelMap: Map<String, String> = emptyMap() // label huruf kecil -> package
+  // label huruf kecil -> daftar package (satu label bisa dipakai beberapa package,
+  // mis. dua entri "Free Fire" terpisah)
+  private var labelToPackages: Map<String, List<String>> = emptyMap()
   private var labelMapAt = 0L
+
+  private var followUpIndex = 0
+  private var watchdogTicks = 0
+  private var lastEvaluateAt = 0L
+  private var recentsActive = false
+  private var lastEvalSignature = ""
+  private var lastCardsLog = ""
 
   private val evaluateRunnable = Runnable { evaluate() }
 
   override fun onAccessibilityEvent(event: AccessibilityEvent) {
     val pkg = event.packageName?.toString().orEmpty()
-    if (pkg == packageName) return
+    val cls = event.className?.toString().orEmpty()
 
     when (event.eventType) {
+      AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+        scheduleEvaluate(SETTLE_DELAY_MS)
+      }
+
       AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-        val cls = event.className?.toString().orEmpty()
-        if (pkg == homePackageName() || looksLikeRecentsClass(cls)) {
-          scheduleEvaluate()
-        } else {
-          // Pengguna pindah ke app lain / layar lain: Recents sudah ditinggalkan
-          handler.removeCallbacks(evaluateRunnable)
+        if (pkg == packageName) {
+          // Kembali ke aplikasi ini: Recents sudah ditinggalkan, jangan tinggalkan overlay
           clearOverlays()
+          return
         }
+        followUpIndex = 0
+        watchdogTicks = 0
+        Log.d(TAG, "event WINDOW_STATE_CHANGED pkg=$pkg cls=$cls")
+        // Jangan mengandalkan daftar package/kelas: sebagian HP (mis. Vivo) mengirim
+        // event jendela lain saat Recents terbuka. Selalu evaluasi ulang; isi pohon
+        // jendela yang menentukan apakah Recents sedang tampil atau tidak.
+        scheduleEvaluate(SETTLE_DELAY_MS)
       }
 
       AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-        // Isi layar Recents berubah (kartu digeser, posisi berubah): perbarui overlay
-        if (pkg == homePackageName() || pkg == lastRecentsPackage) {
-          scheduleEvaluate()
-        }
+        if (pkg == packageName) return
+        if (!shouldTrackContentChanges(pkg, cls)) return
+        // Saat Recents tidak tampil, jangan menelusuri pohon tiap event: cukup sesekali
+        val idle = overlayViews.isEmpty() && pendingTargets == null && !recentsActive
+        val since = SystemClock.uptimeMillis() - lastEvaluateAt
+        val delay = if (idle) maxOf(SETTLE_DELAY_MS, IDLE_CONTENT_MIN_INTERVAL_MS - since) else SETTLE_DELAY_MS
+        scheduleEvaluate(delay)
       }
     }
+  }
+
+  private fun shouldTrackContentChanges(pkg: String, cls: String): Boolean {
+    if (overlayViews.isNotEmpty() || pendingTargets != null) return true
+    if (pkg.isNotEmpty() && pkg == homePackageName()) return true
+    if (pkg.isNotEmpty() && pkg == lastRecentsPackage) return true
+    if (pkg == "com.android.systemui") return true
+    return looksLikeRecentsClass(cls)
   }
 
   override fun onInterrupt() {
@@ -131,49 +179,185 @@ class RecentsBlurService : AccessibilityService() {
     super.onDestroy()
   }
 
-  private fun scheduleEvaluate() {
+  private fun scheduleEvaluate(delayMs: Long) {
     handler.removeCallbacks(evaluateRunnable)
-    handler.postDelayed(evaluateRunnable, SETTLE_DELAY_MS)
+    handler.postDelayed(evaluateRunnable, delayMs)
   }
 
   private fun evaluate() {
-    val root = rootInActiveWindow
-    if (root == null) {
+    lastEvaluateAt = SystemClock.uptimeMillis()
+    val selected = selectedApps()
+    if (!readEnabled()) {
+      // "Aktifkan blur" dimatikan: jangan pernah menampilkan blur
       clearOverlays()
       return
     }
-    val pkg = root.packageName?.toString().orEmpty()
-    if (pkg == packageName) return
-
-    val selected = selectedApps()
     if (selected.isEmpty()) {
+      clearOverlays()
+      return
+    }
+    if (readIntensity().coerceIn(0, 100) <= 0) {
+      clearOverlays()
+      return
+    }
+
+    refreshLabelMap()
+    if (labelToPackages.isEmpty()) {
       clearOverlays()
       return
     }
 
     val dm = resources.displayMetrics
-    val cards = findTaskCards(root, dm.widthPixels, dm.heightPixels)
+    val sw = dm.widthPixels
+    val sh = dm.heightPixels
+    val selectedLabels = labelToPackages
+      .filterValues { pkgs -> pkgs.any { it in selected } }
+      .keys
 
-    if (cards.isEmpty()) {
-      // Bukan layar Recents (mis. masih di Home) atau kartu tidak terbaca
+    val roots = candidateRoots()
+    val parts = ArrayList<String>()
+    var foundCards: List<TaskCard> = emptyList()
+    var recentsHint = false
+
+    for ((tag, root) in roots) {
+      val pkg = root.packageName?.toString().orEmpty()
+      if (pkg == packageName) {
+        parts += "[$tag pkg=$pkg (app sendiri, dilewati)]"
+        continue
+      }
+      val snaps = ArrayList<NodeSnap>()
+      val hint = collectSnaps(root, snaps, 0)
+      val cards = findTaskCards(snaps, sw, sh)
+      val hitNodes = snaps.filter { s ->
+        s.texts.any { t -> selectedLabels.any { lbl -> textMatchesLabel(t, lbl) } }
+      }
+      var info = "[$tag pkg=$pkg nodes=${snaps.size} hint=${hint || pkg == homePackageName() || pkg == lastRecentsPackage} cards=${cards.size}"
+      if (hitNodes.isNotEmpty()) {
+        info += " labels=" + hitNodes.take(6).joinToString {
+          "'${it.texts.firstOrNull().orEmpty()}'@${it.rect.toShortString()}"
+        }
+      }
+      if (cards.isEmpty() && hint) {
+        // Contoh struktur pohon untuk diagnosis kalau kartu tidak terbaca
+        info += " tree=" + snaps.filter { it.depth <= 2 && it.rect.width() * it.rect.height() > sw * sh / 100 }
+          .take(8)
+          .joinToString { "${it.cls.substringAfterLast('.')}@${it.rect.toShortString()}" }
+      }
+      info += "]"
+      parts += info
+
+      recentsHint = recentsHint || hint || pkg == homePackageName() || pkg == lastRecentsPackage
+      if (cards.isNotEmpty()) {
+        foundCards = cards
+        lastRecentsPackage = pkg
+        break
+      }
+    }
+
+    recentsActive = foundCards.isNotEmpty()
+    val targets = foundCards.filter { card -> card.packages.any { it in selected } }
+    logSummary(
+      "evaluate: enabled=true selected=${selected.size} kartu=${foundCards.size} target=${targets.size} " +
+        parts.joinToString(" ")
+    )
+
+    if (roots.isEmpty()) {
       clearOverlays()
+      followUpIndex = 0
       return
     }
 
-    lastRecentsPackage = pkg
-    val targets = cards.filter { it.packageName in selected }
-    Log.d(
-      TAG,
-      "Recents ($pkg): ${cards.size} kartu terbaca, ${targets.size} dipilih: " +
-        cards.joinToString { "${it.label}@${it.rect.toShortString()}" }
-    )
+    if (foundCards.isEmpty()) {
+      watchdogTicks = 0
+      clearOverlays()
+      maybeFollowUp(recentsHint)
+      return
+    }
+
+    followUpIndex = 0
+    val cardsLog = "Recents (${lastRecentsPackage}): ${foundCards.size} kartu terbaca, ${targets.size} dipilih: " +
+      foundCards.joinToString { "${it.label}@${it.rect.toShortString()}" }
+    if (cardsLog != lastCardsLog) {
+      lastCardsLog = cardsLog
+      Log.i(TAG, cardsLog)
+    }
 
     if (targets.isEmpty()) {
       clearOverlays()
+      scheduleWatchdog()
       return
     }
-    if (overlaysShownFor == targets || pendingTargets == targets) return
+
+    val alreadyShown = sameTargets(overlaysShownFor, targets)
+    val alreadyPending = pendingTargets?.let { sameTargets(it, targets) } == true
+    if (alreadyShown || alreadyPending) {
+      scheduleWatchdog()
+      return
+    }
     capture(targets)
+    scheduleWatchdog()
+  }
+
+  private fun maybeFollowUp(recentsHint: Boolean) {
+    if (!recentsHint) {
+      followUpIndex = 0
+      return
+    }
+    if (followUpIndex < FOLLOW_UP_DELAYS_MS.size) {
+      val delay = FOLLOW_UP_DELAYS_MS[followUpIndex]
+      followUpIndex++
+      Log.d(TAG, "kartu belum terbaca, coba lagi dalam ${delay}ms")
+      scheduleEvaluate(delay)
+    } else {
+      followUpIndex = 0
+    }
+  }
+
+  private fun scheduleWatchdog() {
+    if (watchdogTicks >= WATCHDOG_MAX_TICKS) return
+    watchdogTicks++
+    scheduleEvaluate(WATCHDOG_INTERVAL_MS)
+  }
+
+  private fun sameTargets(a: List<TaskCard>, b: List<TaskCard>): Boolean {
+    if (a.size != b.size) return false
+    for (i in a.indices) {
+      val x = a[i]
+      val y = b[i]
+      if (x.label != y.label || x.packages != y.packages) return false
+      if (abs(x.rect.left - y.rect.left) > RECT_TOLERANCE_PX) return false
+      if (abs(x.rect.top - y.rect.top) > RECT_TOLERANCE_PX) return false
+      if (abs(x.rect.right - y.rect.right) > RECT_TOLERANCE_PX) return false
+      if (abs(x.rect.bottom - y.rect.bottom) > RECT_TOLERANCE_PX) return false
+    }
+    return true
+  }
+
+  private fun logSummary(sig: String) {
+    if (sig == lastEvalSignature) return
+    lastEvalSignature = sig
+    Log.i(TAG, sig)
+  }
+
+  // Pohon jendela aktif, plus jendela aplikasi lain (kalau tersedia) sebagai cadangan
+  private fun candidateRoots(): List<Pair<String, AccessibilityNodeInfo>> {
+    val out = ArrayList<Pair<String, AccessibilityNodeInfo>>()
+    val active = runCatching { rootInActiveWindow }.getOrNull()
+    if (active != null) out += "aktif" to active
+
+    val wins = runCatching { windows }.getOrNull().orEmpty()
+    var added = 0
+    for (w in wins) {
+      if (added >= 4) break
+      val type = runCatching { w.type }.getOrDefault(AccessibilityWindowInfo.TYPE_APPLICATION)
+      if (type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+      val r = runCatching { w.root }.getOrNull() ?: continue
+      if (active != null && r == active) continue
+      if (out.any { it.second == r }) continue
+      out += "jendela(typen=$type)" to r
+      added++
+    }
+    return out
   }
 
   private fun capture(targets: List<TaskCard>, attempt: Int = 1) {
@@ -189,6 +373,10 @@ class RecentsBlurService : AccessibilityService() {
       pendingTargets = null
       return
     }
+    Log.d(
+      TAG,
+      "capture: percobaan $attempt, ${targets.size} kartu, intensitas=$intensity"
+    )
 
     // Di bawah Android 12 belum ada RenderEffect: kartu terpilih digelapkan
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
@@ -213,6 +401,7 @@ class RecentsBlurService : AccessibilityService() {
         if (bitmap == null) {
           retryOrDim(targets, attempt, token, "bitmap kosong")
         } else {
+          Log.d(TAG, "screenshot ok ${bitmap.width}x${bitmap.height}")
           showBlurOverlays(targets, bitmap, intensity)
         }
       }
@@ -227,6 +416,7 @@ class RecentsBlurService : AccessibilityService() {
     runCatching {
       takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
     }.onFailure {
+      Log.w(TAG, "takeScreenshot error: ${it.message}")
       retryOrDim(targets, attempt, token, it.message ?: "gagal")
     }
   }
@@ -286,6 +476,11 @@ class RecentsBlurService : AccessibilityService() {
     }
     overlaysShownFor = shown
     pendingTargets = null
+    Log.i(
+      TAG,
+      "blur: ${shown.size}/${targets.size} overlay terpasang, radius=${radius.toInt()}px " +
+        shown.joinToString { "${it.label}@${it.rect.toShortString()}" }
+    )
   }
 
   // Cadangan Android 11 / saat screenshot gagal: kartu terpilih digelapkan
@@ -314,6 +509,7 @@ class RecentsBlurService : AccessibilityService() {
     }
     overlaysShownFor = shown
     pendingTargets = null
+    Log.i(TAG, "lapisan gelap: ${shown.size}/${targets.size} overlay terpasang")
   }
 
   private fun addOverlay(view: View, rect: Rect): Boolean {
@@ -338,7 +534,7 @@ class RecentsBlurService : AccessibilityService() {
       overlayViews += view
       true
     }.getOrElse {
-      Log.w(TAG, "Gagal memasang overlay: ${it.message}")
+      Log.w(TAG, "Gagal memasang overlay: ${it.javaClass.simpleName}: ${it.message}")
       false
     }
   }
@@ -371,31 +567,41 @@ class RecentsBlurService : AccessibilityService() {
 
   // ---- Pembacaan kartu app di layar Recents lewat pohon aksesibilitas ----
 
-  private fun findTaskCards(root: AccessibilityNodeInfo, sw: Int, sh: Int): List<TaskCard> {
-    refreshLabelMap()
-    if (labelMap.isEmpty()) return emptyList()
-
-    val snaps = ArrayList<NodeSnap>()
-    collectSnaps(root, snaps, 0)
-    if (snaps.isEmpty()) return emptyList()
-
-    // 1. Calon kartu: node yang ukurannya seperti kartu Recents dan bukan kontainer
-    val cardRects = ArrayList<Rect>()
+  private fun findTaskCards(snaps: List<NodeSnap>, sw: Int, sh: Int): List<TaskCard> {
+    // 1. Calon kartu: node yang ukurannya seperti kartu Recents
+    val candidates = ArrayList<Rect>()
     for (snap in snaps) {
       val r = snap.rect
       if (!isTaskCardBounds(r, sw, sh)) continue
-      if (hasSmallerCardInside(snaps, r, sw, sh)) continue
-      if (cardRects.none { it == r }) cardRects += Rect(r)
+      if (candidates.none { it == r }) candidates += Rect(r)
     }
-    if (cardRects.isEmpty()) return emptyList()
+    if (candidates.isEmpty()) return emptyList()
 
-    // 2. Cocokkan tiap kartu dengan app lewat teks di dalam / tepat di sekitar kartu
+    // 2. Ambil kandidat paling luar saja: node di dalam kartu (mis. gambar snapshot
+    //    atau kontainer isinya) tidak perlu diblur terpisah
+    val outer = candidates.filter { r -> candidates.none { o -> o != r && coversMostly(o, r) } }
+    if (outer.isEmpty()) return emptyList()
+
+    // 3. Cocokkan tiap kartu dengan app lewat teks di dalam / tepat di sekitar kartu
     val result = ArrayList<TaskCard>()
-    for (r in cardRects) {
+    val used = ArrayList<Rect>()
+    for (r in outer) {
+      if (used.any { it == r }) continue
+      used += Rect(r)
       val match = matchCardLabel(r, snaps, sw, sh) ?: continue
-      result += TaskCard(Rect(r), match.packageName, match.label)
+      result += TaskCard(Rect(r), match.packages, match.label)
     }
     return result
+  }
+
+  private fun coversMostly(outer: Rect, inner: Rect): Boolean {
+    if (outer == inner) return false
+    val area = inner.width().toLong() * inner.height()
+    if (area <= 0) return false
+    val inter = Rect(outer)
+    if (!inter.intersect(inner)) return false
+    val interArea = inter.width().toLong() * inter.height()
+    return interArea >= area * 0.9
   }
 
   private fun isTaskCardBounds(r: Rect, sw: Int, sh: Int): Boolean {
@@ -403,32 +609,18 @@ class RecentsBlurService : AccessibilityService() {
     val h = r.height()
     if (w <= 0 || h <= 0) return false
     if (w < sw * MIN_CARD_WIDTH_RATIO || h < sh * MIN_CARD_HEIGHT_RATIO) return false
-    // Kontainer layar penuh (RecentsView, recycler) bukan kartu
-    if (w > sw * 0.95f && h > sh * 0.5f) return false
-    // Kartu Recents berbentuk tegak (lebih tinggi daripada lebar)
-    if (h < w * 0.9f) return false
+    if (w > sw * MAX_CARD_WIDTH_RATIO || h > sh * MAX_CARD_HEIGHT_RATIO) return false
+    val aspect = h.toFloat() / w
+    if (aspect < MIN_CARD_ASPECT || aspect > MAX_CARD_ASPECT) return false
     // Sebagian besar harus masih di dalam layar
     if (r.right <= 0 || r.bottom <= 0 || r.left >= sw || r.top >= sh) return false
     return true
   }
 
-  private fun hasSmallerCardInside(snaps: List<NodeSnap>, rect: Rect, sw: Int, sh: Int): Boolean {
-    val area = rect.width().toLong() * rect.height()
-    for (other in snaps) {
-      val q = other.rect
-      if (q == rect) continue
-      val qArea = q.width().toLong() * q.height()
-      if (qArea >= area * 0.85) continue
-      if (!isTaskCardBounds(q, sw, sh)) continue
-      if (rect.contains(q)) return true
-    }
-    return false
-  }
-
   private fun matchCardLabel(card: Rect, snaps: List<NodeSnap>, sw: Int, sh: Int): LabelMatch? {
     val expanded = Rect(card)
-    expanded.inset(-(sw * 0.05f).toInt(), -(sh * 0.03f).toInt())
-    expanded.top -= (sh * 0.06f).toInt()
+    expanded.inset(-(sw * 0.10f).toInt(), -(sh * 0.04f).toInt())
+    expanded.top -= (sh * 0.10f).toInt()
 
     var bestScore = Int.MAX_VALUE
     var best: LabelMatch? = null
@@ -450,16 +642,24 @@ class RecentsBlurService : AccessibilityService() {
     return best
   }
 
+  private fun textMatchesLabel(raw: String, label: String): Boolean {
+    val text = raw.trim().lowercase(Locale.ROOT)
+    if (text == label) return true
+    if (!text.startsWith(label)) return false
+    val next = text[label.length]
+    return !next.isLetterOrDigit()
+  }
+
   private fun matchLabel(raw: String): LabelMatch? {
     val text = raw.trim().lowercase(Locale.ROOT)
     if (text.length < 2) return null
 
     // Cocok persis, mis. "Chrome" atau "WhatsApp"
-    labelMap[text]?.let { return LabelMatch(it, text, true) }
+    labelToPackages[text]?.let { return LabelMatch(it, text, true) }
 
     // Cocok dengan keterangan tambahan, mis. "Chrome, 1 dari 3"
     var bestLabel: String? = null
-    for (label in labelMap.keys) {
+    for (label in labelToPackages.keys) {
       if (label.length < 2 || label.length >= text.length) continue
       if (!text.startsWith(label)) continue
       val next = text[label.length]
@@ -467,48 +667,58 @@ class RecentsBlurService : AccessibilityService() {
       if (bestLabel == null || label.length > bestLabel.length) bestLabel = label
     }
     val label = bestLabel ?: return null
-    val pkg = labelMap[label] ?: return null
-    return LabelMatch(pkg, label, false)
+    val pkgs = labelToPackages[label] ?: return null
+    return LabelMatch(pkgs, label, false)
   }
 
-  private fun collectSnaps(node: AccessibilityNodeInfo, out: MutableList<NodeSnap>, depth: Int) {
-    if (out.size >= MAX_NODES) return
+  // Mengembalikan true kalau pohon ini terlihat seperti jendela Recents/launcher
+  private fun collectSnaps(
+    node: AccessibilityNodeInfo,
+    out: MutableList<NodeSnap>,
+    depth: Int
+  ): Boolean {
+    if (out.size >= MAX_NODES) return false
+    var sawHint = false
     val r = Rect()
     node.getBoundsInScreen(r)
+    val cls = node.className?.toString().orEmpty()
     val texts = ArrayList<String>(2)
     val t = node.text?.toString()?.trim()
     if (!t.isNullOrEmpty()) texts += t
     val d = node.contentDescription?.toString()?.trim()
     if (!d.isNullOrEmpty() && d != t) texts += d
-    out += NodeSnap(r, texts)
+    out += NodeSnap(r, texts, cls, depth)
+    if (looksLikeRecentsClass(cls)) sawHint = true
 
-    if (depth >= MAX_NODE_DEPTH) return
+    if (depth >= MAX_NODE_DEPTH) return sawHint
     val count = node.childCount
     for (i in 0 until count) {
-      if (out.size >= MAX_NODES) return
+      if (out.size >= MAX_NODES) break
       val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-      collectSnaps(child, out, depth + 1)
+      if (collectSnaps(child, out, depth + 1)) sawHint = true
     }
+    return sawHint
   }
 
   private fun refreshLabelMap() {
     val now = SystemClock.uptimeMillis()
-    if (labelMap.isNotEmpty() && now - labelMapAt < LABEL_CACHE_MS) return
+    if (labelToPackages.isNotEmpty() && now - labelMapAt < LABEL_CACHE_MS) return
 
     val pm = packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
-    val map = HashMap<String, String>()
+    val map = HashMap<String, MutableList<String>>()
     for (ri in resolved) {
       val pkg = ri.activityInfo?.packageName ?: continue
       if (pkg == packageName) continue
       val label = runCatching { ri.loadLabel(pm).toString().trim() }.getOrNull().orEmpty()
       if (label.length < 2) continue
       val key = label.lowercase(Locale.ROOT)
-      if (!map.containsKey(key)) map[key] = pkg
+      val list = map[key] ?: ArrayList<String>().also { map[key] = it }
+      if (!list.contains(pkg)) list += pkg
     }
     if (map.isNotEmpty()) {
-      labelMap = map
+      labelToPackages = map
       labelMapAt = now
     }
   }
@@ -533,6 +743,9 @@ class RecentsBlurService : AccessibilityService() {
 
   private fun selectedApps(): Set<String> =
     prefs().getStringSet(KEY_SELECTED_APPS, emptySet())?.toSet().orEmpty()
+
+  private fun readEnabled(): Boolean =
+    prefs().getBoolean(KEY_ENABLED, false)
 
   private fun readIntensity(): Int =
     prefs().getInt(KEY_INTENSITY, DEFAULT_INTENSITY)
