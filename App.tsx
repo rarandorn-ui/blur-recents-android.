@@ -10,6 +10,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import Diagnostics from './src/Diagnostics';
 import {
   type AppInfo,
   disable,
@@ -25,6 +26,7 @@ import {
 } from './src/blurRecents';
 
 export default function App() {
+  const [screen, setScreen] = useState<'main' | 'diag'>('main');
   const [blurOn, setBlurOn] = useState(false);
   const [intensity, setIntensityState] = useState(60);
   const [accessibilityOn, setAccessibilityOn] = useState(false);
@@ -57,6 +59,10 @@ export default function App() {
     );
   }
 
+  if (screen === 'diag') {
+    return <Diagnostics onBack={() => setScreen('main')} />;
+  }
+
   const onToggle = (value: boolean) => {
     if (value) enable();
     else disable();
@@ -73,7 +79,15 @@ export default function App() {
 
   const header = (
     <View>
-      <Text style={styles.title}>Blur di Recents</Text>
+      <View style={styles.titleRow}>
+        <Text style={styles.title}>Blur di Recents</Text>
+        <TouchableOpacity
+          onPress={() => setScreen('diag')}
+          hitSlop={{ top: 10, bottom: 10, left: 12, right: 12 }}
+        >
+          <Text style={styles.diagLink}>Diagnostik</Text>
+        </TouchableOpacity>
+      </View>
 
       <View style={styles.row}>
         <Text style={styles.label}>Aktifkan blur</Text>
@@ -130,10 +144,13 @@ export default function App() {
       </TouchableOpacity>
 
       <Text style={styles.hint}>
-        Recents akan diblur setiap kali dibuka, selama ada app yang dipilih di bawah.
+        Recents akan diblur hanya untuk app yang dipilih di bawah.
       </Text>
 
-      <Text style={styles.section}>Pilih app</Text>
+      <View style={styles.sectionRow}>
+        <Text style={styles.sectionInline}>Pilih app</Text>
+        <Text style={styles.count}>{selected.length} dipilih</Text>
+      </View>
     </View>
   );
 
@@ -174,11 +191,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  titleRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'baseline',
+    marginBottom: 20,
+  },
   title: {
     fontSize: 22,
     fontWeight: '700',
-    marginBottom: 20,
     color: '#1d2330',
+  },
+  diagLink: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#2f6fed',
+    paddingLeft: 12,
   },
   section: {
     fontSize: 16,
@@ -186,6 +214,23 @@ const styles = StyleSheet.create({
     marginTop: 24,
     marginBottom: 10,
     color: '#1d2330',
+  },
+  sectionRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 24,
+    marginBottom: 10,
+  },
+  sectionInline: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#1d2330',
+  },
+  count: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#2f6fed',
   },
   row: {
     flexDirection: 'row',
