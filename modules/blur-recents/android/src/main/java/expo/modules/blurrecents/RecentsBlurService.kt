@@ -83,8 +83,6 @@ private data class TaskCard(val rect: Rect, val packages: List<String>, val labe
 
 private class NodeSnap(val rect: Rect, val texts: List<String>, val cls: String, val depth: Int)
 
-private class LabelMatch(val packages: List<String>, val label: String, val exact: Boolean)
-
 class RecentsBlurService : AccessibilityService() {
   private val handler = Handler(Looper.getMainLooper())
   private var lastNoisyEventLogAt = 0L
@@ -247,9 +245,10 @@ class RecentsBlurService : AccessibilityService() {
       }
       val snaps = ArrayList<NodeSnap>()
       val hint = collectSnaps(root, snaps, 0)
-      val cards = findTaskCards(snaps, sw, sh)
+      val cardDiag = ArrayList<String>()
+      val cards = findTaskCardsByAnchors(snaps, sw, sh, selectedLabels, cardDiag)
       val hitNodes = snaps.filter { s ->
-        s.texts.any { t -> selectedLabels.any { lbl -> textMatchesLabel(t, lbl) } }
+        isOnScreen(s.rect, sw, sh) && s.texts.any { t -> selectedLabels.any { lbl -> textMatchesLabel(t, lbl) } }
       }
       var info = "[$tag pkg=$pkg nodes=${snaps.size} hint=${hint || pkg == homePackageName() || pkg == lastRecentsPackage} cards=${cards.size}"
       if (hitNodes.isNotEmpty()) {
@@ -257,7 +256,10 @@ class RecentsBlurService : AccessibilityService() {
           "'${it.texts.firstOrNull().orEmpty()}'@${it.rect.toShortString()}"
         }
       }
-      if (cards.isEmpty() && hint) {
+      if (cardDiag.isNotEmpty()) {
+        // Jangkar yang ketemu + kotak kartu yang dipilih (termasuk daftar ancestor)
+        info += " anc=" + cardDiag.take(4).joinToString(" | ")
+      } else if (cards.isEmpty() && hint) {
         // Contoh struktur pohon untuk diagnosis kalau kartu tidak terbaca
         info += " tree=" + snaps.filter { it.depth <= 2 && it.rect.width() * it.rect.height() > sw * sh / 100 }
           .take(8)
@@ -590,41 +592,120 @@ class RecentsBlurService : AccessibilityService() {
 
   // ---- Pembacaan kartu app di layar Recents lewat pohon aksesibilitas ----
 
-  private fun findTaskCards(snaps: List<NodeSnap>, sw: Int, sh: Int): List<TaskCard> {
-    // 1. Calon kartu: node yang ukurannya seperti kartu Recents
-    val candidates = ArrayList<Rect>()
-    for (snap in snaps) {
-      val r = snap.rect
-      if (!isTaskCardBounds(r, sw, sh)) continue
-      if (candidates.none { it == r }) candidates += Rect(r)
+  // Kartu dicari dari jangkar: node berteks yang cocok dengan nama app yang dipilih
+  // (mis. judul "ADM" di atas kartu). Teks lain seperti "terjemahan layar" tidak
+  // pernah dianggap sebagai kartu.
+  private fun findTaskCardsByAnchors(
+    snaps: List<NodeSnap>,
+    sw: Int,
+    sh: Int,
+    selectedLabels: Set<String>,
+    diag: MutableList<String>
+  ): List<TaskCard> {
+    val candidates = ArrayList<Triple<Int, Int, TaskCard>>() // (dekat atas layar, keyakinan, kartu)
+    for (anchor in snaps) {
+      if (anchor.texts.isEmpty()) continue
+      if (!isOnScreen(anchor.rect, sw, sh)) continue
+      // Label terpilih yang cocok dengan teks jangkar (cocok persis dulu, lalu awalan terpanjang)
+      val matchedLabel = selectedLabels
+        .filter { lbl -> anchor.texts.any { t -> textMatchesLabel(t, lbl) } }
+        .sortedWith(
+          compareByDescending<String> { lbl ->
+            anchor.texts.any { t -> t.trim().lowercase(Locale.ROOT) == lbl }
+          }.thenByDescending { it.length }
+        )
+        .firstOrNull() ?: continue
+      val pkgs = labelToPackages[matchedLabel] ?: continue
+      val upList = ancestorsOf(anchor, snaps).joinToString(",") {
+        "${it.cls.substringAfterLast('.')}@${it.rect.toShortString()}"
+      }
+      val pick = cardRectForAnchor(anchor, snaps, sw, sh)
+      if (pick == null) {
+        diag += "'${anchor.texts.first()}'@${anchor.rect.toShortString()}->tidak ada kotak up=$upList"
+        continue
+      }
+      val rect = pick.first
+      val conf = pick.second
+      val how = pick.third
+      diag += "'${anchor.texts.first()}'@${anchor.rect.toShortString()}->$how@${rect.toShortString()} up=$upList"
+      val nearTop = if (anchor.rect.centerY() < sh * 0.25f) 1 else 0
+      candidates += Triple(nearTop, conf, TaskCard(rect, pkgs, matchedLabel))
     }
-    if (candidates.isEmpty()) return emptyList()
 
-    // 2. Ambil kandidat paling luar saja: node di dalam kartu (mis. gambar snapshot
-    //    atau kontainer isinya) tidak perlu diblur terpisah
-    val outer = candidates.filter { r -> candidates.none { o -> o != r && coversMostly(o, r) } }
-    if (outer.isEmpty()) return emptyList()
-
-    // 3. Cocokkan tiap kartu dengan app lewat teks di dalam / tepat di sekitar kartu
+    // Jangkar di bagian atas layar didahulukan; lalu keyakinan kotak lebih tinggi menang.
+    // Kartu yang tumpang tindih hanya diambil sekali.
     val result = ArrayList<TaskCard>()
-    val used = ArrayList<Rect>()
-    for (r in outer) {
-      if (used.any { it == r }) continue
-      used += Rect(r)
-      val match = matchCardLabel(r, snaps, sw, sh) ?: continue
-      result += TaskCard(Rect(r), match.packages, match.label)
+    val ordered = candidates.sortedWith(
+      compareByDescending<Triple<Int, Int, TaskCard>> { it.first }.thenByDescending { it.second }
+    )
+    for ((_, _, card) in ordered) {
+      if (result.size >= MAX_OVERLAYS) continue
+      if (result.any { overlapFraction(it.rect, card.rect) >= 0.5f }) continue
+      result += card
     }
     return result
   }
 
-  private fun coversMostly(outer: Rect, inner: Rect): Boolean {
-    if (outer == inner) return false
-    val area = inner.width().toLong() * inner.height()
-    if (area <= 0) return false
-    val inter = Rect(outer)
-    if (!inter.intersect(inner)) return false
-    val interArea = inter.width().toLong() * inter.height()
-    return interArea >= area * 0.9
+  // Kotak kartu untuk sebuah jangkar, berurutan dari yang paling pasti:
+  // 1) ancestor yang ukurannya seperti kartu, 2) wadah besar yang memuat jangkar,
+  // 3) perkiraan geometri dari posisi judul di bagian atas layar.
+  private fun cardRectForAnchor(anchor: NodeSnap, snaps: List<NodeSnap>, sw: Int, sh: Int): Triple<Rect, Int, String>? {
+    val anchorArea = anchor.rect.width().toLong() * anchor.rect.height()
+    val ancestors = snaps.filter { s ->
+      s.depth < anchor.depth &&
+        s.rect.width() > 0 && s.rect.height() > 0 &&
+        s.rect.width().toLong() * s.rect.height() >= anchorArea &&
+        s.rect.contains(anchor.rect.centerX(), anchor.rect.centerY()) &&
+        isOnScreen(s.rect, sw, sh)
+    }
+    // 1. Ancestor seukuran kartu Recents: ambil yang paling kecil (terdekat)
+    val cardAnc = ancestors
+      .filter { isTaskCardBounds(it.rect, sw, sh) }
+      .minByOrNull { it.rect.width().toLong() * it.rect.height() }
+    if (cardAnc != null) return Triple(Rect(cardAnc.rect), 3, "ancestor")
+
+    // 2. Wadah besar yang memuat jangkar (batas sedikit dilonggarkan, bukan seluruh layar)
+    val holder = ancestors
+      .filter { isCardContainer(it.rect, sw, sh) }
+      .minByOrNull { it.rect.width().toLong() * it.rect.height() }
+    if (holder != null) return Triple(Rect(holder.rect), 2, "wadah")
+
+    // 3. Perkiraan geometri: hanya untuk judul kartu di bagian atas layar.
+    //    Ukuran mengikuti kartu Recents Redmi/Vivo 720x1600: kiri 16,5%, kanan 83,5%,
+    //    atas = bawah judul + 1,7% layar, tinggi 67% layar.
+    val cy = anchor.rect.centerY()
+    if (cy in 0 until (sh * 0.25f).toInt() && anchor.rect.width() < sw * 0.5f) {
+      val top = anchor.rect.bottom + (sh * 0.017f).toInt()
+      val bottom = minOf((sh * 0.95f).toInt(), top + (sh * 0.67f).toInt())
+      val r = Rect((sw * 0.165f).toInt(), top, (sw * 0.835f).toInt(), bottom)
+      if (isTaskCardBounds(r, sw, sh)) return Triple(r, 1, "perkiraan")
+    }
+    return null
+  }
+
+  // Daftar ancestor terdekat sebuah node (yang memuat titik tengahnya), untuk log diagnosa
+  private fun ancestorsOf(anchor: NodeSnap, snaps: List<NodeSnap>): List<NodeSnap> =
+    snaps.filter { s ->
+      s.depth < anchor.depth && s.rect.width() > 0 && s.rect.height() > 0 &&
+        s.rect.contains(anchor.rect.centerX(), anchor.rect.centerY())
+    }.sortedBy { it.rect.width().toLong() * it.rect.height() }.take(4)
+
+  private fun overlapFraction(a: Rect, b: Rect): Float {
+    val inter = Rect(a)
+    if (!inter.intersect(b)) return 0f
+    val area = minOf(a.width().toLong() * a.height(), b.width().toLong() * b.height())
+    if (area <= 0) return 0f
+    return inter.width().toLong() * inter.height() / area.toFloat()
+  }
+
+  // Node yang benar-benar ada di layar: kotak valid dan sebagian besar tidak terpotong
+  private fun isOnScreen(r: Rect, sw: Int, sh: Int): Boolean {
+    if (r.width() <= 0 || r.height() <= 0) return false
+    if (r.centerX() !in 0..sw || r.centerY() !in 0..sh) return false
+    val inter = Rect(r)
+    if (!inter.intersect(0, 0, sw, sh)) return false
+    val area = r.width().toLong() * r.height()
+    return inter.width().toLong() * inter.height() >= area / 2
   }
 
   private fun isTaskCardBounds(r: Rect, sw: Int, sh: Int): Boolean {
@@ -635,34 +716,20 @@ class RecentsBlurService : AccessibilityService() {
     if (w > sw * MAX_CARD_WIDTH_RATIO || h > sh * MAX_CARD_HEIGHT_RATIO) return false
     val aspect = h.toFloat() / w
     if (aspect < MIN_CARD_ASPECT || aspect > MAX_CARD_ASPECT) return false
-    // Sebagian besar harus masih di dalam layar
     if (r.right <= 0 || r.bottom <= 0 || r.left >= sw || r.top >= sh) return false
     return true
   }
 
-  private fun matchCardLabel(card: Rect, snaps: List<NodeSnap>, sw: Int, sh: Int): LabelMatch? {
-    val expanded = Rect(card)
-    expanded.inset(-(sw * 0.10f).toInt(), -(sh * 0.04f).toInt())
-    expanded.top -= (sh * 0.10f).toInt()
-
-    var bestScore = Int.MAX_VALUE
-    var best: LabelMatch? = null
-
-    for (snap in snaps) {
-      if (snap.texts.isEmpty()) continue
-      val r = snap.rect
-      val inCore = card.contains(r.centerX(), r.centerY())
-      if (!inCore && !expanded.contains(r.centerX(), r.centerY())) continue
-      for (text in snap.texts) {
-        val m = matchLabel(text) ?: continue
-        val score = (if (inCore) 0 else 2) + (if (m.exact) 0 else 1)
-        if (score < bestScore || (score == bestScore && m.label.length > (best?.label?.length ?: 0))) {
-          bestScore = score
-          best = m
-        }
-      }
-    }
-    return best
+  // Wadah besar yang masih masuk akal sebagai kotak kartu (bukan latar/root satu layar)
+  private fun isCardContainer(r: Rect, sw: Int, sh: Int): Boolean {
+    val w = r.width()
+    val h = r.height()
+    if (w < sw * MIN_CARD_WIDTH_RATIO || h < sh * MIN_CARD_HEIGHT_RATIO) return false
+    if (w > sw * 0.95f || h > sh * 0.92f) return false
+    val aspect = h.toFloat() / w
+    if (aspect < MIN_CARD_ASPECT || aspect > MAX_CARD_ASPECT) return false
+    if (w.toLong() * h >= sw.toLong() * sh * 0.85) return false
+    return true
   }
 
   private fun textMatchesLabel(raw: String, label: String): Boolean {
@@ -671,27 +738,6 @@ class RecentsBlurService : AccessibilityService() {
     if (!text.startsWith(label)) return false
     val next = text[label.length]
     return !next.isLetterOrDigit()
-  }
-
-  private fun matchLabel(raw: String): LabelMatch? {
-    val text = raw.trim().lowercase(Locale.ROOT)
-    if (text.length < 2) return null
-
-    // Cocok persis, mis. "Chrome" atau "WhatsApp"
-    labelToPackages[text]?.let { return LabelMatch(it, text, true) }
-
-    // Cocok dengan keterangan tambahan, mis. "Chrome, 1 dari 3"
-    var bestLabel: String? = null
-    for (label in labelToPackages.keys) {
-      if (label.length < 2 || label.length >= text.length) continue
-      if (!text.startsWith(label)) continue
-      val next = text[label.length]
-      if (next.isLetterOrDigit()) continue
-      if (bestLabel == null || label.length > bestLabel.length) bestLabel = label
-    }
-    val label = bestLabel ?: return null
-    val pkgs = labelToPackages[label] ?: return null
-    return LabelMatch(pkgs, label, false)
   }
 
   // Mengembalikan true kalau pohon ini terlihat seperti jendela Recents/launcher
